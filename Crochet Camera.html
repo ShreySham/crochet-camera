@@ -53,6 +53,8 @@
   </div>
   <div class="settings" id="exposureControls" hidden>
     <label><input type="checkbox" id="meter" checked> Auto exposure on workpiece</label>
+    <label><input type="checkbox" id="hold" checked> Hold once settled</label>
+    <button id="reset" type="button" disabled>Reset exposure</button>
     <label for="white">Color temperature</label>
     <input id="white" type="range" min="2000" max="7500" step="100" value="5000">
     <output id="whiteValue" for="white">5000 K</output>
@@ -286,11 +288,16 @@
       meterPending = true;
       fetch('/exposure', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'meter', reading, white: Number(byId('white').value) })
+        body: JSON.stringify({ action: 'meter', reading, white: Number(byId('white').value),
+          hold: byId('hold').checked, tracked: Boolean(found) })
       }).then(response => response.json()).then(result => {
         if (!stream || !byId('meter').checked) return;
-        const message = result.error || (reading
-          ? `Shutter 1/${Math.round(2 ** -result.shutter)} s` : 'Holding exposure while target is hidden');
+        byId('reset').disabled = !result.held;
+        const shutter = `1/${Math.round(2 ** -result.shutter)} s`;
+        const message = result.error || (result.held ? `Shutter held at ${shutter}`
+          : !reading ? 'Holding exposure while target is hidden'
+          : !byId('hold').checked ? `Shutter ${shutter}`
+          : found ? `Settling, shutter ${shutter}` : `Shutter ${shutter}, holds after you click your target`);
         if (byId('exposureStatus').value !== message) byId('exposureStatus').value = message;
       }).catch(() => {
         if (stream && byId('meter').checked) byId('exposureStatus').value = 'Exposure controller disconnected';
@@ -301,6 +308,7 @@
       if (!localExposure) return;
       navigator.sendBeacon('/exposure', new Blob(['{"action":"restore"}'], { type: 'application/json' }));
       byId('exposureStatus').value = '';
+      byId('reset').disabled = true;
     }
 
     function paint() {
@@ -404,7 +412,17 @@
       showWhite();
       localStorage.setItem('crochetCameraWhite', byId('white').value);
     });
+    byId('hold').addEventListener('change', () => {
+      localStorage.setItem('crochetCameraHold', byId('hold').checked);
+    });
+    byId('reset').addEventListener('click', () => {
+      byId('reset').disabled = true;
+      fetch('/exposure', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"action":"release"}'
+      }).catch(() => { byId('exposureStatus').value = 'Exposure controller disconnected'; });
+    });
     if (localExposure) {
+      byId('hold').checked = localStorage.getItem('crochetCameraHold') !== 'false';
       byId('white').value = localStorage.getItem('crochetCameraWhite') || 5000;
       showWhite();
     }

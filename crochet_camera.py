@@ -97,6 +97,9 @@ class WorkpieceExposure:
         self.next_adjustment = 0
         self.direction = 0
         self.consecutive = 0
+        self.held = None
+        self.last_step = 0
+        self.failing = None
 
     def get(self):
         value, flags = Long(), Long()
@@ -134,9 +137,9 @@ class WorkpieceExposure:
             return
         kelvin = max(self.white_min, min(self.white_max, kelvin))
         kelvin = self.white_min + (kelvin - self.white_min) // self.white_step * self.white_step
+        self.white = kelvin
         if self.get_white() != (kelvin, MANUAL):
             self.set_white(kelvin, MANUAL)
-        self.white = kelvin
 
     def connect(self):
         self.control, self.processing = query_controls()
@@ -151,31 +154,73 @@ class WorkpieceExposure:
         self.step = step
         self.connect_white()
         self.original = self.get()
+        self.value = self.original[0]
         # Start at the camera's current exposure. Camera Auto can be restored on exit.
         self.set(max(self.minimum, min(self.maximum, self.original[0])), MANUAL)
         self.next_adjustment = monotonic() + .375
 
-    def update(self, reading, kelvin):
+    def release(self):
+        self.held = None
+        self.last_step = 0
+
+    def meter(self, *args):
+        """Update, riding out the brief errors the Kiyo Pro returns while it is busy."""
+        try:
+            self.update(*args)
+            self.failing = None
+        except OSError:
+            if self.original is None:
+                raise
+            if self.failing is None:
+                self.failing = monotonic()
+            if monotonic() - self.failing > 3:
+                raise
+        return self.value
+
+    @staticmethod
+    def retry(read):
+        for _ in range(6):
+            try:
+                return read()
+            except OSError:
+                sleep(.15)
+        return read()
+
+    def update(self, reading, kelvin, hold=False, tracked=False):
+        """Meter the workpiece. With hold, keep the shutter once a tracked target has settled."""
         self.last_seen = monotonic()
+        if not hold:
+            self.release()
         if not self.control:
             self.connect()
         else:
             current, mode = self.get()
-            if current != self.value or mode != MANUAL:
-                self.set(max(self.minimum, min(self.maximum, current)), MANUAL)
+            wanted = self.value if self.held is None else self.held
+            if current != wanted or mode != MANUAL:
+                adopted = current if self.held is None else self.held
+                self.set(max(self.minimum, min(self.maximum, adopted)), MANUAL)
                 self.consecutive = 0
         self.lock_white(kelvin)
-        if reading is None or self.last_seen < self.next_adjustment:
+        if self.held is not None or reading is None or self.last_seen < self.next_adjustment:
             return self.value
         peak, clipped = reading
         direction = -1 if peak > 246 or clipped > .045 else 1 if peak < 165 else 0
         self.consecutive = self.consecutive + 1 if direction == self.direction else 1
         self.direction = direction
+        if not tracked:
+            self.last_step = 0
+        settling = hold and tracked
         threshold = 3 if direction < 0 else 7
-        if direction and self.consecutive >= threshold:
+        if settling and not direction and self.consecutive >= 8:
+            self.held = self.value
+        elif direction and self.consecutive >= threshold:
             proposed = max(self.minimum, min(self.maximum, self.value + direction * self.step))
-            if proposed != self.value:
+            # Stop at a limit, or on the darker side when no whole stop fits between the thresholds.
+            if settling and (proposed == self.value or direction > 0 > self.last_step):
+                self.held = self.value
+            elif proposed != self.value:
                 self.set(proposed, MANUAL)
+                self.last_step = direction
             self.next_adjustment = self.last_seen + .65
             self.consecutive = 0
         return self.value
@@ -185,19 +230,19 @@ class WorkpieceExposure:
             return
         try:
             pending = []
-            if self.original and self.get() == (self.value, MANUAL):
+            if self.original and self.retry(self.get) == (self.value, MANUAL):
                 value, flags = self.original
                 target = (0, AUTOMATIC) if flags & AUTOMATIC else (value, MANUAL)
                 pending.append((self.control, EXPOSURE, self.get, target))
-            if self.original_white and self.get_white() == (self.white, MANUAL):
+            if self.original_white and self.retry(self.get_white) == (self.white, MANUAL):
                 pending.append((self.processing, WHITE_BALANCE, self.get_white, self.original_white))
             # The Kiyo Pro can lose either of two quick writes, so recheck both until they hold.
             for _ in range(8):
-                missed = [entry for entry in pending if not self.holds(entry)]
+                missed = [entry for entry in pending if not self.retry(lambda: self.holds(entry))]
                 if not missed:
                     break
                 for interface, setting, _, (value, mode) in missed:
-                    check(invoke(interface, 4, (Long, Long, Long), setting, value, mode))
+                    invoke(interface, 4, (Long, Long, Long), setting, value, mode)
                     sleep(.15)
             else:
                 raise OSError('The Kiyo Pro did not restore its automatic settings.')
@@ -212,6 +257,8 @@ class WorkpieceExposure:
             self.white = None
             self.direction = 0
             self.consecutive = 0
+            self.failing = None
+            self.release()
 
     @staticmethod
     def holds(entry):
@@ -268,7 +315,11 @@ class Controller(BaseHTTPRequestHandler):
                 kelvin = data['white']
                 if type(kelvin) is not int:
                     raise ValueError('Invalid white balance.')
-                result = {'shutter': exposure.update(reading, kelvin)}
+                shutter = exposure.meter(reading, kelvin, data.get('hold') is True, data.get('tracked') is True)
+                result = {'shutter': shutter, 'held': exposure.held is not None}
+            elif data['action'] == 'release':
+                exposure.release()
+                result = {'held': False}
             else:
                 raise ValueError('Unknown exposure action.')
             self.reply(200, json.dumps(result).encode(), 'application/json')
