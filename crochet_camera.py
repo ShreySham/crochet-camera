@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 import uuid
 import webbrowser
@@ -190,7 +190,14 @@ class WorkpieceExposure:
         finally:
             try:
                 if self.original_white and self.get_white() == (self.white, MANUAL):
-                    self.set_white(*self.original_white)
+                    # The camera can ignore this write just after an exposure change.
+                    for _ in range(6):
+                        self.set_white(*self.original_white)
+                        sleep(.15)
+                        if self.get_white()[1] == self.original_white[1]:
+                            break
+                    else:
+                        raise OSError('The Kiyo Pro did not restore its white balance.')
             finally:
                 if self.processing:
                     invoke(self.processing, 2, ())
