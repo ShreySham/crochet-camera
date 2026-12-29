@@ -53,6 +53,9 @@
   </div>
   <div class="settings" id="exposureControls" hidden>
     <label><input type="checkbox" id="meter" checked> Auto exposure on workpiece</label>
+    <label for="white">Color temperature</label>
+    <input id="white" type="range" min="2000" max="7500" step="100" value="5000">
+    <output id="whiteValue" for="white">5000 K</output>
     <output id="exposureStatus" aria-live="polite"></output>
   </div>
   <p>The shot holds while your hands cover the piece, then slowly widens if it stays hidden. Click the stitches again to retarget. Keep both windows open during the stream.</p>
@@ -73,7 +76,7 @@
     meterCanvas.width = 64;
     meterCanvas.height = 48;
     const meterContext = meterCanvas.getContext('2d', { willReadFrequently: true });
-    const localExposure = window.location?.origin === 'http://127.0.0.1:8765';
+    const localExposure = /^http:\/\/127\.0\.0\.1:\d+$/.test(window.location?.origin);
     byId('exposureControls').hidden = !localExposure;
     const size = sampleWidth * sampleHeight;
     const mask = new Uint8Array(size);
@@ -283,7 +286,7 @@
       meterPending = true;
       fetch('/exposure', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'meter', reading })
+        body: JSON.stringify({ action: 'meter', reading, white: Number(byId('white').value) })
       }).then(response => response.json()).then(result => {
         if (!stream || !byId('meter').checked) return;
         const message = result.error || (reading
@@ -396,6 +399,15 @@
     byId('clear').addEventListener('click', clearTarget);
     byId('mode').addEventListener('change', clearTarget);
     byId('zoom').addEventListener('input', event => { byId('zoomValue').value = Number(event.target.value).toFixed(1) + '×'; });
+    const showWhite = () => { byId('whiteValue').value = byId('white').value + ' K'; };
+    byId('white').addEventListener('input', () => {
+      showWhite();
+      localStorage.setItem('crochetCameraWhite', byId('white').value);
+    });
+    if (localExposure) {
+      byId('white').value = localStorage.getItem('crochetCameraWhite') || 5000;
+      showWhite();
+    }
     byId('meter').addEventListener('change', event => { if (!event.target.checked) restoreExposure(); });
 
     function stopCamera() {

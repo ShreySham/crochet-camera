@@ -1,20 +1,19 @@
 """Open the Crochet Camera locally and let its workpiece meter control the Kiyo Pro shutter."""
+import argparse
 import ctypes as ct
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
-import sys
 from time import monotonic
 from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
 
-ADDRESS = '127.0.0.1:8765'
-ORIGIN = f'http://{ADDRESS}'
 PAGE = Path(__file__).with_name('Crochet Camera.html')
 EXPOSURE = 4
+WHITE_BALANCE = 7
 AUTOMATIC = 1
 MANUAL = 2
 Pointer = ct.c_void_p
@@ -45,8 +44,8 @@ def check(result):
         raise OSError(f'Camera driver returned 0x{result & 0xffffffff:08x}')
 
 
-def query_exposure():
-    """Find the Kiyo Pro by its USB IDs and open IAMCameraControl."""
+def query_controls():
+    """Find the Kiyo Pro by its USB IDs and open IAMCameraControl and IAMVideoProcAmp."""
     ole = ct.OleDLL('ole32')
     system, devices, bind, source, control = (Pointer() for _ in range(5))
     ole.CoCreateInstance(ref(Guid('62be5d10-60eb-11d0-bd3b-00a0c911ce86')), None, 1,
@@ -72,14 +71,11 @@ def query_exposure():
                 processing = Pointer()
                 if invoke(source, 0, (GuidIn, PointerOut),
                           ref(Guid('c6e13360-30ac-11d0-a18c-00a0c9118956')), ref(processing)) == 0:
-                    try:
-                        backlight, flags = Long(), Long()
-                        if (invoke(processing, 5, (Long, LongOut, LongOut), 8, ref(backlight), ref(flags)) == 0
-                                and backlight.value):
-                            invoke(processing, 4, (Long, Long, Long), 8, 0, MANUAL)
-                    finally:
-                        invoke(processing, 2, ())
-                return control
+                    backlight, flags = Long(), Long()
+                    if (invoke(processing, 5, (Long, LongOut, LongOut), 8, ref(backlight), ref(flags)) == 0
+                            and backlight.value):
+                        invoke(processing, 4, (Long, Long, Long), 8, 0, MANUAL)
+                return control, processing
             finally:
                 invoke(moniker, 2, ())
         raise OSError('Razer Kiyo Pro was not found.')
@@ -92,7 +88,10 @@ def query_exposure():
 class WorkpieceExposure:
     def __init__(self):
         self.control = None
+        self.processing = None
         self.original = None
+        self.original_white = None
+        self.white = None
         self.value = None
         self.last_seen = 0
         self.next_adjustment = 0
@@ -110,8 +109,37 @@ class WorkpieceExposure:
         if not actual_mode & mode:
             raise OSError('The Kiyo Pro did not accept the exposure mode.')
 
+    def get_white(self):
+        value, flags = Long(), Long()
+        check(invoke(self.processing, 5, (Long, LongOut, LongOut), WHITE_BALANCE, ref(value), ref(flags)))
+        return value.value, flags.value
+
+    def set_white(self, value, mode):
+        check(invoke(self.processing, 4, (Long, Long, Long), WHITE_BALANCE, value, mode))
+
+    def connect_white(self):
+        if not self.processing:
+            return
+        limits = [Long() for _ in range(5)]
+        if invoke(self.processing, 3, (Long, LongOut, LongOut, LongOut, LongOut, LongOut),
+                  WHITE_BALANCE, *(ref(value) for value in limits)) != 0:
+            return
+        self.white_min, self.white_max, self.white_step, _, modes = (entry.value for entry in limits)
+        if modes & MANUAL and self.white_step > 0:
+            self.original_white = self.get_white()
+
+    def lock_white(self, kelvin):
+        # Automatic white balance recolors the picture after every shutter step.
+        if not self.original_white:
+            return
+        kelvin = max(self.white_min, min(self.white_max, kelvin))
+        kelvin = self.white_min + (kelvin - self.white_min) // self.white_step * self.white_step
+        if self.get_white() != (kelvin, MANUAL):
+            self.set_white(kelvin, MANUAL)
+        self.white = kelvin
+
     def connect(self):
-        self.control = query_exposure()
+        self.control, self.processing = query_controls()
         limits = [Long() for _ in range(5)]
         check(invoke(self.control, 3, (Long, LongOut, LongOut, LongOut, LongOut, LongOut),
                      EXPOSURE, *(ref(value) for value in limits)))
@@ -121,12 +149,13 @@ class WorkpieceExposure:
         self.minimum = minimum
         self.maximum = min(maximum, -7)
         self.step = step
+        self.connect_white()
         self.original = self.get()
         # Start at the camera's current exposure. Camera Auto can be restored on exit.
         self.set(max(self.minimum, min(self.maximum, self.original[0])), MANUAL)
         self.next_adjustment = monotonic() + .375
 
-    def update(self, reading):
+    def update(self, reading, kelvin):
         self.last_seen = monotonic()
         if not self.control:
             self.connect()
@@ -135,6 +164,7 @@ class WorkpieceExposure:
             if current != self.value or mode != MANUAL:
                 self.set(max(self.minimum, min(self.maximum, current)), MANUAL)
                 self.consecutive = 0
+        self.lock_white(kelvin)
         if reading is None or self.last_seen < self.next_adjustment:
             return self.value
         peak, clipped = reading
@@ -158,11 +188,25 @@ class WorkpieceExposure:
                 value, flags = self.original
                 self.set(0 if flags & AUTOMATIC else value, AUTOMATIC if flags & AUTOMATIC else MANUAL)
         finally:
-            invoke(self.control, 2, ())
-            self.control = None
-            self.original = None
-            self.direction = 0
-            self.consecutive = 0
+            try:
+                if self.original_white and self.get_white() == (self.white, MANUAL):
+                    self.set_white(*self.original_white)
+            finally:
+                if self.processing:
+                    invoke(self.processing, 2, ())
+                invoke(self.control, 2, ())
+                self.control = None
+                self.processing = None
+                self.original = None
+                self.original_white = None
+                self.white = None
+                self.direction = 0
+                self.consecutive = 0
+
+
+class Server(HTTPServer):
+    # On Windows, address reuse would let two copies share a port and split its requests.
+    allow_reuse_address = False
 
 
 class Controller(BaseHTTPRequestHandler):
@@ -182,14 +226,14 @@ class Controller(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def do_GET(self):
-        if self.headers.get('Host') != ADDRESS or urlsplit(self.path).path not in ('/', '/Crochet%20Camera.html'):
+        if self.headers.get('Host') != self.server.address or urlsplit(self.path).path not in ('/', '/Crochet%20Camera.html'):
             self.send_error(404)
             return
         self.reply(200, PAGE.read_bytes(), 'text/html; charset=utf-8')
 
     def do_POST(self):
-        if (self.path != '/exposure' or self.headers.get('Host') != ADDRESS or
-                self.headers.get('Origin') != ORIGIN or self.headers.get('Content-Type') != 'application/json'):
+        if (self.path != '/exposure' or self.headers.get('Host') != self.server.address or
+                self.headers.get('Origin') != self.server.origin or self.headers.get('Content-Type') != 'application/json'):
             self.send_error(403)
             return
         exposure = self.server.exposure
@@ -205,7 +249,10 @@ class Controller(BaseHTTPRequestHandler):
                 reading = data['reading']
                 if reading is not None and not (0 <= reading[0] <= 255 and 0 <= reading[1] <= 1):
                     raise ValueError('Invalid exposure reading.')
-                result = {'shutter': exposure.update(reading)}
+                kelvin = data['white']
+                if type(kelvin) is not int:
+                    raise ValueError('Invalid white balance.')
+                result = {'shutter': exposure.update(reading, kelvin)}
             else:
                 raise ValueError('Unknown exposure action.')
             self.reply(200, json.dumps(result).encode(), 'application/json')
@@ -220,20 +267,30 @@ class Controller(BaseHTTPRequestHandler):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--no-browser', action='store_true')
+    options = parser.parse_args()
+    try:
+        server = Server(('127.0.0.1', options.port), Controller)
+    except OSError as error:
+        raise SystemExit(f'Port {options.port} is unavailable. Close any other Crochet Camera window first. ({error})')
+    server.address = f'127.0.0.1:{options.port}'
+    server.origin = f'http://{server.address}'
     ole = ct.OleDLL('ole32')
     ole.CoInitialize(None)
     exposure = WorkpieceExposure()
     try:
-        with HTTPServer(('127.0.0.1', 8765), Controller) as server:
+        with server:
             server.timeout = .5
             server.exposure = exposure
-            print(f'Crochet Camera is running at {ORIGIN}. Keep this window open while using it.', flush=True)
-            if '--no-browser' not in sys.argv:
+            print(f'Crochet Camera is running at {server.origin}. Keep this window open while using it.', flush=True)
+            if not options.no_browser:
                 edge = Path(r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')
                 if edge.is_file():
-                    subprocess.Popen([str(edge), '--new-window', ORIGIN + '/'])
+                    subprocess.Popen([str(edge), '--new-window', server.origin + '/'])
                 else:
-                    webbrowser.open(ORIGIN + '/')
+                    webbrowser.open(server.origin + '/')
             while True:
                 server.handle_request()
                 if exposure.control and monotonic() - exposure.last_seen > 8:
