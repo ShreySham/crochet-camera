@@ -184,31 +184,40 @@ class WorkpieceExposure:
         if not self.control:
             return
         try:
+            pending = []
             if self.original and self.get() == (self.value, MANUAL):
                 value, flags = self.original
-                self.set(0 if flags & AUTOMATIC else value, AUTOMATIC if flags & AUTOMATIC else MANUAL)
+                target = (0, AUTOMATIC) if flags & AUTOMATIC else (value, MANUAL)
+                pending.append((self.control, EXPOSURE, self.get, target))
+            if self.original_white and self.get_white() == (self.white, MANUAL):
+                pending.append((self.processing, WHITE_BALANCE, self.get_white, self.original_white))
+            # The Kiyo Pro can lose either of two quick writes, so recheck both until they hold.
+            for _ in range(8):
+                missed = [entry for entry in pending if not self.holds(entry)]
+                if not missed:
+                    break
+                for interface, setting, _, (value, mode) in missed:
+                    check(invoke(interface, 4, (Long, Long, Long), setting, value, mode))
+                    sleep(.15)
+            else:
+                raise OSError('The Kiyo Pro did not restore its automatic settings.')
         finally:
-            try:
-                if self.original_white and self.get_white() == (self.white, MANUAL):
-                    # The camera can ignore this write just after an exposure change.
-                    for _ in range(6):
-                        self.set_white(*self.original_white)
-                        sleep(.15)
-                        if self.get_white()[1] == self.original_white[1]:
-                            break
-                    else:
-                        raise OSError('The Kiyo Pro did not restore its white balance.')
-            finally:
-                if self.processing:
-                    invoke(self.processing, 2, ())
-                invoke(self.control, 2, ())
-                self.control = None
-                self.processing = None
-                self.original = None
-                self.original_white = None
-                self.white = None
-                self.direction = 0
-                self.consecutive = 0
+            if self.processing:
+                invoke(self.processing, 2, ())
+            invoke(self.control, 2, ())
+            self.control = None
+            self.processing = None
+            self.original = None
+            self.original_white = None
+            self.white = None
+            self.direction = 0
+            self.consecutive = 0
+
+    @staticmethod
+    def holds(entry):
+        _, _, read, (value, mode) = entry
+        current, flags = read()
+        return bool(flags & mode) and (mode == AUTOMATIC or current == value)
 
 
 class Server(HTTPServer):
