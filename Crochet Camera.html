@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crochet Camera Controls</title>
+  <style>
+    :root { color-scheme: dark; font-family: 'Segoe UI', sans-serif; background: #14191a; color: #f4f2eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { max-width: 1440px; padding: clamp(20px, 4vw, 56px); margin: auto; }
+    h1 { font: 500 clamp(36px, 6vw, 60px) Georgia, serif; margin: 0 0 10px; }
+    p { color: #b9c6be; line-height: 1.5; margin: 0 0 20px; }
+    .toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 24px 0; }
+    button, select { font: inherit; padding: 9px 14px; color: inherit; background: #26312e; border: 1px solid #45564f; border-radius: 8px; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    #start { background: #c3e3a7; color: #1c2b1a; border-color: transparent; font-weight: 650; }
+    #status { min-height: 1.5em; color: #c3e3a7; }
+    .views { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr)); gap: 20px; }
+    figure { margin: 0; min-width: 0; }
+    figcaption { margin-bottom: 8px; color: #b9c6be; }
+    canvas { width: 100%; aspect-ratio: 16 / 9; display: block; background: #080a0a; border-radius: 8px; }
+    #wide.ready { cursor: crosshair; }
+    .settings { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 20px 0; }
+    output { font-variant-numeric: tabular-nums; min-width: 3em; }
+    video { width: 1px; height: 1px; position: fixed; opacity: .01; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <h1>Crochet Camera</h1>
+  <p>Start the camera and click a patch of stitches in the wide view. Choose an area of fabric clear of fingers and loose yarn.</p>
+  <div class="toolbar">
+    <button id="start" type="button">Start camera</button>
+    <button id="open" type="button">Open OBS output</button>
+    <button id="clear" type="button" disabled>Clear target</button>
+  </div>
+  <p id="status" role="status">Camera is off.</p>
+  <div class="views">
+    <figure><figcaption>Wide view · click your target</figcaption><canvas id="wide" width="960" height="540" aria-label="Wide camera view"></canvas></figure>
+    <figure><figcaption>Stream view</figcaption><canvas id="shot" width="1280" height="720" aria-label="Cropped camera view"></canvas></figure>
+  </div>
+  <div class="settings">
+    <label for="mode">Track</label>
+    <select id="mode">
+      <option value="fabric">Crochet piece</option>
+      <option value="marker">Stitch marker</option>
+      <option value="yarn">Solid-color yarn</option>
+    </select>
+    <label for="zoom">Maximum zoom</label>
+    <input id="zoom" type="range" min="1" max="3" step=".1" value="1.8">
+    <output id="zoomValue" for="zoom">1.8×</output>
+  </div>
+  <div class="settings" id="exposureControls" hidden>
+    <label><input type="checkbox" id="meter" checked> Auto exposure on workpiece</label>
+    <output id="exposureStatus" aria-live="polite"></output>
+  </div>
+  <p>The shot holds while your hands cover the piece, then slowly widens if it stays hidden. Click the stitches again to retarget. Keep both windows open during the stream.</p>
+  <video id="camera" muted playsinline></video>
+  <script>
+    'use strict';
+    const byId = id => document.getElementById(id);
+    const camera = byId('camera');
+    const wide = byId('wide');
+    const shot = byId('shot');
+    const wideContext = wide.getContext('2d');
+    const shotContext = shot.getContext('2d');
+    const sample = document.createElement('canvas');
+    const sampleWidth = sample.width = 320;
+    const sampleHeight = sample.height = 180;
+    const sampleContext = sample.getContext('2d', { willReadFrequently: true });
+    const meterCanvas = document.createElement('canvas');
+    meterCanvas.width = 64;
+    meterCanvas.height = 48;
+    const meterContext = meterCanvas.getContext('2d', { willReadFrequently: true });
+    const localExposure = window.location?.origin === 'http://127.0.0.1:8765';
+    byId('exposureControls').hidden = !localExposure;
+    const size = sampleWidth * sampleHeight;
+    const mask = new Uint8Array(size);
+    const queue = new Int32Array(size);
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+    let stream, target, position, lastFound = 0, nextTrack = 0, popup, outputContext;
+    let framing = { x: .5, y: .5, scale: 1 };
+    let frameTimer, lastFrame = 0, source;
+    let nextMeter = 0, meterPending = false;
+
+    function status(message) {
+      if (byId('status').textContent !== message) byId('status').textContent = message;
+    }
+
+    function color(pixels, offset) {
+      const r = pixels[offset], g = pixels[offset + 1], b = pixels[offset + 2];
+      const sum = Math.max(45, r + g + b);
+      const high = Math.max(r, g, b);
+      const saturation = (high - Math.min(r, g, b)) / Math.max(1, high);
+      const cr = r - g, cb = b - g;
+      const chroma = Math.max(1, Math.hypot(cr, cb));
+      return { r: r / sum, g: g / sum, light: sum, saturation, u: cr / chroma, v: cb / chroma };
+    }
+
+    // A fixed reference prevents an occluding hand from becoming the new target.
+    const stride = sampleWidth + 1;
+    const density = new Float32Array(stride * (sampleHeight + 1));
+    const texture = new Float32Array(density.length);
+    let candidate = null;
+    let previousTime = 0;
+    let focus = { x: .5, y: .5 };
+
+    function learnFabric(pixels, x, y) {
+      const patch = [];
+      for (let row = Math.max(0, y - 4); row <= Math.min(sampleHeight - 1, y + 4); row++) {
+        for (let col = Math.max(0, x - 4); col <= Math.min(sampleWidth - 1, x + 4); col++) {
+          patch.push(color(pixels, (row * sampleWidth + col) * 4));
+        }
+      }
+      const median = key => patch.map(entry => entry[key]).sort((a, b) => a - b)[Math.floor(patch.length / 2)];
+      return { fabric: true, r: median('r'), g: median('g'), light: median('light') };
+    }
+
+    function boxSum(table, x, y, radius) {
+      const left = Math.max(0, x - radius), right = Math.min(sampleWidth, x + radius);
+      const top = Math.max(0, y - radius) * stride, bottom = Math.min(sampleHeight, y + radius) * stride;
+      return table[bottom + right] - table[bottom + left] - table[top + right] + table[top + left];
+    }
+
+    function findFabric(pixels, previous, age) {
+      // Score dense groups of stitches. A strand or hook has little matching area.
+      for (let row = 0; row < sampleHeight; row++) {
+        let coverage = 0, detail = 0;
+        for (let col = 0; col < sampleWidth; col++) {
+          const offset = 4 * (row * sampleWidth + col);
+          const r = pixels[offset], g = pixels[offset + 1], b = pixels[offset + 2];
+          const sum = Math.max(45, r + g + b);
+          const dr = r / sum - target.r, dg = g / sum - target.g;
+          const difference = dr * dr + dg * dg + (dr + dg) ** 2;
+          if (difference < .005 && sum > target.light * .35 && sum < target.light * 2.15) {
+            const weight = 1 - difference / .005;
+            coverage += weight;
+            if (row && col) {
+              const gradient = Math.abs(g - pixels[offset - 3]) + Math.abs(g - pixels[offset - 4 * sampleWidth + 1]);
+              detail += weight * Math.min(1, gradient / 36);
+            }
+          }
+          const index = (row + 1) * stride + col + 1;
+          density[index] = density[index - stride] + coverage;
+          texture[index] = texture[index - stride] + detail;
+        }
+      }
+      let best = null, bestScore = 0;
+      const reach = clamp(30 + age * .095, 30, 380);
+      const oldX = previous.x * sampleWidth, oldY = previous.y * sampleHeight;
+      for (let y = 4; y < sampleHeight; y += 2) {
+        for (let x = 4; x < sampleWidth; x += 2) {
+          const distance = Math.hypot(x - oldX, y - oldY);
+          if (distance > reach) continue;
+          const core = boxSum(density, x, y, 7);
+          if (core < 54) continue;
+          const area = boxSum(density, x, y, 14);
+          const edges = boxSum(texture, x, y, 14);
+          if (area < 100 || edges < 10) continue;
+          const quality = (core + area * .36 + edges * .8);
+          const score = quality / (1 + distance / Math.max(32, reach * .55));
+          if (score > bestScore) {
+            bestScore = score;
+            best = { x: x / sampleWidth, y: y / sampleHeight, quality };
+          }
+        }
+      }
+      if (!best || best.quality < (target.reference || 0) * .38) {
+        candidate = null;
+        return null;
+      }
+      // Require repeated evidence before moving to a different patch after a cover.
+      const jump = Math.hypot(best.x * sampleWidth - oldX, best.y * sampleHeight - oldY);
+      if (jump > 20 || age > 300) {
+        const consistent = candidate && Math.hypot(best.x - candidate.x, best.y - candidate.y) < .07;
+        candidate = { ...best, count: consistent ? candidate.count + 1 : 1 };
+        if (candidate.count < 4) return null;
+      }
+      candidate = null;
+      target.reference ??= best.quality;
+      return best;
+    }
+
+    function findTarget(pixels, previous, age) {
+      if (target.fabric) return findFabric(pixels, previous, age);
+      const marker = byId('mode').value === 'marker';
+      const toleranceSquared = .075 ** 2;
+      const radius = marker ? clamp(.09 + age / 2200, .09, 1.5) : clamp(.22 + age / 2500, .22, 1.5);
+      const minSaturation = Math.max(.18, target.saturation * .5);
+      for (let i = 0; i < size; i++) {
+        const offset = i * 4;
+        const r = pixels[offset], g = pixels[offset + 1], b = pixels[offset + 2];
+        const sum = Math.max(45, r + g + b);
+        const dr = r / sum - target.r, dg = g / sum - target.g;
+        mask[i] = 0;
+        if (dr * dr + dg * dg > toleranceSquared ||
+            sum < Math.max(50, target.light * .38) || sum > target.light * 2.3) continue;
+        if (marker) {
+          const high = Math.max(r, g, b);
+          if (high - Math.min(r, g, b) < minSaturation * high) continue;
+          const cr = r - g, cb = b - g;
+          if (cr * target.u + cb * target.v < .9 * Math.hypot(cr, cb)) continue;
+        }
+        mask[i] = 1;
+      }
+      let best = null;
+      let bestScore = 0;
+      for (let i = 0; i < size; i++) {
+        if (!mask[i]) continue;
+        let head = 0, end = 1, sumX = 0, sumY = 0;
+        let minX = sampleWidth, minY = sampleHeight, maxX = 0, maxY = 0;
+        queue[0] = i;
+        mask[i] = 0;
+        while (head < end) {
+          const pixel = queue[head++];
+          const x = pixel % sampleWidth, y = Math.floor(pixel / sampleWidth);
+          sumX += x;
+          sumY += y;
+          minX = Math.min(minX, x);
+          maxX = Math.max(maxX, x);
+          minY = Math.min(minY, y);
+          maxY = Math.max(maxY, y);
+          if (x > 0 && mask[pixel - 1]) { mask[pixel - 1] = 0; queue[end++] = pixel - 1; }
+          if (x < sampleWidth - 1 && mask[pixel + 1]) { mask[pixel + 1] = 0; queue[end++] = pixel + 1; }
+          if (y > 0 && mask[pixel - sampleWidth]) { mask[pixel - sampleWidth] = 0; queue[end++] = pixel - sampleWidth; }
+          if (y < sampleHeight - 1 && mask[pixel + sampleWidth]) { mask[pixel + sampleWidth] = 0; queue[end++] = pixel + sampleWidth; }
+        }
+        if (end < (marker ? 5 : 25) || end > size * (marker ? .025 : .43)) continue;
+        const x = (sumX / end + .5) / sampleWidth;
+        const y = (sumY / end + .5) / sampleHeight;
+        const distance = Math.hypot(x - previous.x, y - previous.y);
+        if (distance > radius) continue;
+        const width = (maxX - minX + 1) / sampleWidth;
+        const height = (maxY - minY + 1) / sampleHeight;
+        const sizeScore = marker && previous.area
+          ? Math.min(end / previous.area, previous.area / end) ** .5
+          : Math.min(2, Math.sqrt(end / (marker ? 12 : 100)));
+        const score = sizeScore / (1 + (marker ? 150 : 36) * distance * distance);
+        if (score > bestScore) {
+          best = { x, y, width, height, area: end };
+          bestScore = score;
+        }
+      }
+      return best;
+    }
+
+    function readWide(context, width, height) {
+      context.drawImage(camera, source.x, source.y, source.width, source.height, 0, 0, width, height);
+    }
+
+    function setSource() {
+      const width = Math.min(camera.videoWidth, camera.videoHeight * 16 / 9);
+      const height = width * 9 / 16;
+      source = { x: (camera.videoWidth - width) / 2, y: (camera.videoHeight - height) / 2, width, height };
+    }
+
+    function meterWorkpiece(now, found) {
+      if (!localExposure || !byId('meter').checked || meterPending || now < nextMeter) return;
+      // Preserve the cadence across camera frames without catching up after a pause.
+      nextMeter = (now - nextMeter > 60 ? now : nextMeter) + 120;
+      let reading = null;
+      if (found || !target) {
+        const width = found ? .20 : .44;
+        const height = found ? .23 : .36;
+        const left = clamp((found ? position.x : .46) - width / 2, 0, 1 - width);
+        const top = clamp((found ? position.y : .68) - height / 2, 0, 1 - height);
+        const w = meterCanvas.width, h = meterCanvas.height;
+        meterContext.drawImage(camera, source.x + left * source.width, source.y + top * source.height,
+          width * source.width, height * source.height, 0, 0, w, h);
+        const data = meterContext.getImageData(0, 0, w, h).data;
+        const histogram = new Uint16Array(256);
+        let clipped = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const peak = Math.max(data[i], data[i + 1], data[i + 2]);
+          histogram[peak]++;
+          if (peak >= 250) clipped++;
+        }
+        let peak = 255, count = 0;
+        while (peak > 0 && (count += histogram[peak]) < w * h * .035) peak--;
+        reading = [peak, clipped / (w * h)];
+      }
+      meterPending = true;
+      fetch('/exposure', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'meter', reading })
+      }).then(response => response.json()).then(result => {
+        if (!stream || !byId('meter').checked) return;
+        const message = result.error || (reading
+          ? `Shutter 1/${Math.round(2 ** -result.shutter)} s` : 'Holding exposure while target is hidden');
+        if (byId('exposureStatus').value !== message) byId('exposureStatus').value = message;
+      }).catch(() => {
+        if (stream && byId('meter').checked) byId('exposureStatus').value = 'Exposure controller disconnected';
+      }).finally(() => { meterPending = false; });
+    }
+
+    function restoreExposure() {
+      if (!localExposure) return;
+      navigator.sendBeacon('/exposure', new Blob(['{"action":"restore"}'], { type: 'application/json' }));
+      byId('exposureStatus').value = '';
+    }
+
+    function paint() {
+      if (!stream || !source || camera.readyState < 2) return;
+      if (camera.currentTime === lastFrame) return;
+      lastFrame = camera.currentTime;
+      const now = performance.now();
+      if (target && now >= nextTrack) {
+        nextTrack = now + 65;
+        readWide(sampleContext, sampleWidth, sampleHeight);
+        const match = findTarget(sampleContext.getImageData(0, 0, sampleWidth, sampleHeight).data, position, now - lastFound);
+        if (match) {
+          position = match;
+          lastFound = now;
+        }
+      }
+      const elapsed = clamp((now - previousTime) / 1000, 0, .08);
+      previousTime = now;
+      const found = target && now - lastFound < 180;
+      const holding = target && !found && now - lastFound < 3200;
+      meterWorkpiece(now, found);
+      const maxZoom = Number(byId('zoom').value);
+      const pieceScale = found && byId('mode').value === 'yarn'
+        ? Math.max(position.width, position.height) * 1.7 : 0;
+      const scale = found ? clamp(Math.max(1 / maxZoom, pieceScale), 0, 1) : 1;
+      if (!holding) {
+        const blend = 1 - Math.exp(-elapsed / (found ? .32 : .95));
+        framing.scale += (scale - framing.scale) * blend;
+        for (const axis of ['x', 'y']) {
+          const delta = (found ? position[axis] : .5) - focus[axis];
+          const slack = found ? (axis === 'x' ? .036 : .052) * framing.scale : 0;
+          focus[axis] += Math.sign(delta) * Math.max(0, Math.abs(delta) - slack);
+          const limit = elapsed * (axis === 'x' ? .33 : .49);
+          framing[axis] += clamp((focus[axis] - framing[axis]) * blend, -limit, limit);
+        }
+      }
+      const left = clamp(framing.x - framing.scale / 2, 0, 1 - framing.scale);
+      const top = clamp(framing.y - framing.scale / 2, 0, 1 - framing.scale);
+      shotContext.drawImage(camera, source.x + left * source.width, source.y + top * source.height,
+        source.width * framing.scale, source.height * framing.scale, 0, 0, shot.width, shot.height);
+      if (popup && !popup.closed && outputContext) outputContext.drawImage(shot, 0, 0);
+      readWide(wideContext, wide.width, wide.height);
+      wideContext.strokeStyle = '#c3e3a7';
+      wideContext.lineWidth = 3;
+      wideContext.strokeRect(left * wide.width, top * wide.height, framing.scale * wide.width, framing.scale * wide.height);
+      if (found) {
+        wideContext.beginPath();
+        wideContext.arc(framing.x * wide.width, framing.y * wide.height, 8, 0, Math.PI * 2);
+        wideContext.stroke();
+      }
+      if (target) status(found ? 'Tracking your target.' : holding ? 'Holding the shot while the target is hidden.' : 'Target out of view. Widening the shot and looking for it.');
+    }
+
+    function clearTarget() {
+      candidate = null;
+      target = null;
+      position = null;
+      byId('clear').disabled = true;
+      if (stream) status('Click the area to follow in the wide view.');
+    }
+
+    wide.addEventListener('pointerdown', event => {
+      if (!stream || !source || camera.readyState < 2) return;
+      const bounds = wide.getBoundingClientRect();
+      const x = clamp((event.clientX - bounds.left) / bounds.width, 0, .9999);
+      const y = clamp((event.clientY - bounds.top) / bounds.height, 0, .9999);
+      readWide(sampleContext, sampleWidth, sampleHeight);
+      const px = Math.floor(x * sampleWidth), py = Math.floor(y * sampleHeight);
+      const firstX = clamp(px - 1, 0, sampleWidth - 3), firstY = clamp(py - 1, 0, sampleHeight - 3);
+      const patch = sampleContext.getImageData(firstX, firstY, 3, 3).data;
+      const colors = Array.from({ length: 9 }, (_, i) => color(patch, i * 4));
+      const centerIndex = (py - firstY) * 3 + px - firstX;
+      const picked = colors[centerIndex];
+      candidate = null;
+      if (byId('mode').value === 'fabric') {
+        target = learnFabric(sampleContext.getImageData(0, 0, sampleWidth, sampleHeight).data, px, py);
+      } else if (byId('mode').value === 'marker') {
+        target = colors.reduce((best, candidate) => {
+          const score = entry => entry.saturation * Math.min(1, entry.light / 150) + (entry === picked ? .12 : 0);
+          return score(candidate) > score(best) ? candidate : best;
+        }, picked);
+        if (target.saturation < .18) {
+          clearTarget();
+          status('Click the solid colored part of the stitch marker.');
+          return;
+        }
+      } else {
+        const median = key => colors.map(value => value[key]).sort((a, b) => a - b)[4];
+        target = { r: median('r'), g: median('g'), light: median('light') };
+      }
+      position = { x, y, width: 0, height: 0 };
+      lastFound = performance.now();
+      nextTrack = 0;
+      byId('clear').disabled = false;
+    });
+    byId('clear').addEventListener('click', clearTarget);
+    byId('mode').addEventListener('change', clearTarget);
+    byId('zoom').addEventListener('input', event => { byId('zoomValue').value = Number(event.target.value).toFixed(1) + '×'; });
+    byId('meter').addEventListener('change', event => { if (!event.target.checked) restoreExposure(); });
+
+    function stopCamera() {
+      clearInterval(frameTimer);
+      restoreExposure();
+      stream?.getTracks().forEach(track => track.stop());
+      stream = null;
+      source = null;
+      camera.srcObject = null;
+      clearTarget();
+      framing = { x: .5, y: .5, scale: 1 };
+      focus = { x: .5, y: .5 };
+      lastFrame = 0;
+      wideContext.clearRect(0, 0, wide.width, wide.height);
+      shotContext.clearRect(0, 0, shot.width, shot.height);
+      outputContext?.clearRect(0, 0, shot.width, shot.height);
+      wide.classList.remove('ready');
+      byId('start').textContent = 'Start camera';
+      status('Camera is off.');
+    }
+
+    byId('start').addEventListener('click', async () => {
+      if (stream) { stopCamera(); return; }
+      byId('start').disabled = true;
+      status('Opening camera…');
+      try {
+        const media = navigator.mediaDevices;
+        if (!media) throw new Error('Open this file in Edge or Chrome to access the camera.');
+        const settings = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } };
+        const selectKiyo = devices => devices.find(device =>
+          device.kind === 'videoinput' && /kiyo pro|1532:0e05/i.test(device.label)
+        );
+        const request = device => media.getUserMedia({
+          video: device ? { ...settings, deviceId: { exact: device.deviceId } } : settings,
+          audio: false
+        });
+        const knownKiyo = selectKiyo(await media.enumerateDevices());
+        stream = await request(knownKiyo);
+        const kiyo = knownKiyo || selectKiyo(await media.enumerateDevices());
+        if (kiyo && !knownKiyo && stream.getVideoTracks()[0].getSettings().deviceId !== kiyo.deviceId) {
+          stream.getTracks().forEach(track => track.stop());
+          stream = await request(kiyo);
+        }
+        stream.getVideoTracks()[0].addEventListener('ended', () => {
+          stopCamera();
+          status('Camera disconnected. Reconnect it and start the camera again.');
+        });
+        camera.srcObject = stream;
+        await camera.play();
+        setSource();
+        frameTimer = setInterval(paint, 30);
+        wide.classList.add('ready');
+        byId('start').textContent = 'Stop camera';
+        status('Click the area to follow in the wide view.');
+      } catch (error) {
+        stopCamera();
+        const help = {
+          NotAllowedError: 'Allow camera access in your browser, then try again.',
+          NotReadableError: 'Close other camera previews, including any direct webcam source in OBS, then try again.',
+          NotFoundError: 'Reconnect the webcam, then try again.'
+        };
+        status(help[error.name] || error.message);
+      } finally {
+        byId('start').disabled = false;
+      }
+    });
+    camera.addEventListener('resize', () => { if (camera.videoWidth && camera.videoHeight) setSource(); });
+
+    byId('open').addEventListener('click', () => {
+      if (popup && !popup.closed) { popup.focus(); return; }
+      popup = window.open('', 'crochet_camera_output', 'popup,width=960,height=540');
+      if (!popup) { status('Allow pop-ups for this file, then try again.'); return; }
+      const doc = popup.document;
+      doc.title = 'Crochet Camera Output';
+      Object.assign(doc.body.style, { margin: '0', background: '#000', overflow: 'hidden' });
+      const canvas = doc.createElement('canvas');
+      canvas.width = shot.width;
+      canvas.height = shot.height;
+      Object.assign(canvas.style, { width: '100vw', height: '100vh', objectFit: 'contain', display: 'block' });
+      doc.body.replaceChildren(canvas);
+      outputContext = canvas.getContext('2d');
+      outputContext.drawImage(shot, 0, 0);
+      const renderWindow = popup;
+      const tick = () => {
+        if (renderWindow.closed || popup !== renderWindow) return;
+        paint();
+        renderWindow.requestAnimationFrame(tick);
+      };
+      renderWindow.requestAnimationFrame(tick);
+    });
+    window.addEventListener('pagehide', () => {
+      stopCamera();
+      if (popup && !popup.closed) popup.close();
+    });
+  </script>
+</body>
+</html>
